@@ -1,4 +1,5 @@
 import re
+import time
 from datetime import datetime
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -42,14 +43,38 @@ class AtlBoeSpider(CityScrapersSpider):
     calendar_element_url = "https://www.atlantapublicschools.us/fs/elements/110257"
     calendar_page_id = "17848"
     # Calendar months read before and after the current one; set with -a,
-    # e.g. -a months_back=1
+    # e.g. -a months_back=3
     months_back = 12
     months_ahead = 6
     # curl-cffi 0.15.0 (Pipfile.lock)'s default Firefox target
     cloudflare_impersonate = "firefox147"
     cloudflare_timeout = 30
     cloudflare_challenge_re = re.compile(r"Just a moment|_cf_chl_opt", re.I)
-    excluded_title_re = re.compile(r"community conversation", re.I)
+    # Cloudflare challenged about a third of back-to-back requests from a
+    # GitHub runner (Dec 2026). Requests share one session, so its cookies
+    # are kept, and are spaced out; a challenged request is retried after
+    # retry_delay seconds, doubling each time. All can be set with -a.
+    request_delay = 2
+    retry_delay = 15
+    max_retries = 2
+    excluded_title_re = re.compile(r"community (?:conversation|meeting)", re.I)
+    crim_center_re = re.compile(r"\bCrim Center\b|\b130 Trinity\b", re.I)
+    # "Pittsburgh Yards (352 University Ave Atlanta, GA 30310) - North
+    # Conference Room"
+    name_address_re = re.compile(r"^(.*?)\s*\((\d+[^)]*)\)\s*(?:-\s*(.*))?$")
+    # Words that don't tell two meetings apart when matching Simbli agendas
+    generic_title_words = {
+        "a",
+        "and",
+        "atlanta",
+        "board",
+        "commission",
+        "committee",
+        "education",
+        "meeting",
+        "of",
+        "the",
+    }
     # Standard text in every event's description, which would otherwise make
     # _get_status mark every meeting cancelled
     standard_notice_re = re.compile(
@@ -91,6 +116,11 @@ class AtlBoeSpider(CityScrapersSpider):
         super().__init__(*args, **kwargs)
         self.months_back = int(self.months_back)
         self.months_ahead = int(self.months_ahead)
+        self.request_delay = float(self.request_delay)
+        self.retry_delay = float(self.retry_delay)
+        self.max_retries = int(self.max_retries)
+        self._session = None
+        self._last_request_time = None
         self._failed_requests = 0
         self._meetings_parsed = 0
 
@@ -152,25 +182,46 @@ class AtlBoeSpider(CityScrapersSpider):
         )
 
     def _cloudflare_get(self, url, required=True):
-        """GET a page behind Cloudflare. Returns an HtmlResponse, or None
-        after counting the failure, or only logging it when not required.
-        Blocks the reactor while it runs."""
-        try:
-            r = cffi_requests.get(
-                url,
-                impersonate=self.cloudflare_impersonate,
-                timeout=self.cloudflare_timeout,
-            )
-            if r.status_code == 200 and not self.cloudflare_challenge_re.search(r.text):
-                return HtmlResponse(url=url, body=r.content, encoding="utf-8")
-            reason = f"{url}: HTTP {r.status_code} (Cloudflare challenge)"
-        except Exception as e:
-            reason = f"{url}: {e!r}"
+        """GET a page behind Cloudflare, retrying a challenge or error.
+        Returns an HtmlResponse, or None after counting the failure, or only
+        logging it when not required. Blocks the reactor while it runs."""
+        reason = None
+        for attempt in range(self.max_retries + 1):
+            if attempt:
+                delay = self.retry_delay * 2 ** (attempt - 1)
+                self.logger.info("Retrying in %ds (%s): %s", delay, reason, url)
+                time.sleep(delay)
+            response, reason = self._cloudflare_attempt(url)
+            if response is not None:
+                return response
+        reason = f"{url}: {reason} after {self.max_retries + 1} attempts"
         if required:
             self._count_failure(reason)
         else:
             self.logger.warning("Request failed: %s", reason)
         return None
+
+    def _cloudflare_attempt(self, url):
+        if self._session is None:
+            self._session = cffi_requests.Session(
+                impersonate=self.cloudflare_impersonate,
+                timeout=self.cloudflare_timeout,
+            )
+        if self._last_request_time is not None:
+            wait = self._last_request_time + self.request_delay - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+        try:
+            r = self._session.get(url)
+        except Exception as e:
+            return None, repr(e)
+        finally:
+            self._last_request_time = time.monotonic()
+        if self.cloudflare_challenge_re.search(r.text):
+            return None, f"HTTP {r.status_code} (Cloudflare challenge)"
+        if r.status_code != 200:
+            return None, f"HTTP {r.status_code}"
+        return HtmlResponse(url=url, body=r.content, encoding="utf-8"), None
 
     def parse_calendar(self, response, simbli_links):
         """All-day events (holidays and breaks) have an "All Day" label
@@ -206,9 +257,10 @@ class AtlBoeSpider(CityScrapersSpider):
             all_day=False,
             time_notes="",
             location=self._parse_location(
-                self._clean(" ".join(event.css(".fsLocation ::text").getall()))
+                self._clean(" ".join(event.css(".fsLocation ::text").getall())),
+                description,
             ),
-            links=self._match_simbli_links(start, classification, simbli_links),
+            links=self._match_simbli_links(start, title, simbli_links),
             source=self.calendar_url,
         )
         status_item = dict(meeting)
@@ -236,19 +288,33 @@ class AtlBoeSpider(CityScrapersSpider):
             dt = dt.astimezone(self.tzinfo).replace(tzinfo=None)
         return dt
 
-    def _parse_location(self, text):
-        """ "Name - Street, City, ST ZIP". The board's own building gets one
-        cleaned-up address."""
+    def _parse_location(self, text, description=""):
+        """The calendar writes locations as "Name - Street, City, ST ZIP",
+        "Name (Street, City, ST ZIP)" or "Name (Street...) - Room". The
+        board's own building gets one address. Without a location, the
+        description is checked for the board's building."""
         if not text:
+            if self.crim_center_re.search(description):
+                return self.default_location
             return {"name": "TBD", "address": ""}
-        if re.search(r"\b130 Trinity\b", text, re.I):
+        if self.crim_center_re.search(text):
             return self.default_location
-        name, sep, address = text.partition(" - ")
-        if sep:
-            return {"name": name.strip(), "address": address.strip()}
-        if re.match(r"^\d+\s", text):
-            return {"name": "", "address": text}
-        return {"name": text, "address": ""}
+        room = ""
+        match = self.name_address_re.match(text)
+        if match:
+            name, address, room = match.groups()
+        else:
+            name, sep, rest = text.partition(" - ")
+            address = ""
+            if re.match(r"^\d+\s", rest):
+                address = rest
+            elif sep:
+                room = rest
+            elif re.match(r"^\d+\s", text):
+                name, address = "", text
+        if room:
+            name = f"{name}, {room}"
+        return {"name": name.strip(), "address": address.strip()}
 
     def _parse_classification(self, title):
         text = title.lower()
@@ -262,7 +328,7 @@ class AtlBoeSpider(CityScrapersSpider):
 
     def _parse_simbli(self, response):
         """Simbli's agenda links by meeting date:
-        {date: [(start, classification, links), ...]}"""
+        {date: [(start, title, links), ...]}"""
         rows = response.css("table#ContentPlaceHolder1_MeetingGrid tbody tr")
         if not rows:
             if self.simbli_bot_check_re.search(response.text):
@@ -285,9 +351,7 @@ class AtlBoeSpider(CityScrapersSpider):
             if not links:
                 continue
             title = self._clean(" ".join(row.css("td:nth-child(2) a ::text").getall()))
-            links_by_date.setdefault(start.date(), []).append(
-                (start, self._parse_classification(title), links)
-            )
+            links_by_date.setdefault(start.date(), []).append((start, title, links))
         return links_by_date
 
     def _parse_simbli_links(self, row):
@@ -304,18 +368,27 @@ class AtlBoeSpider(CityScrapersSpider):
             }
         ]
 
-    def _match_simbli_links(self, start, classification, simbli_links):
+    def _match_simbli_links(self, start, title, simbli_links):
         """The Simbli meeting at the same start time, or else the only one
-        that day of the same kind (the two sources' times sometimes
-        differ)."""
+        that day whose title shares a distinctive word ("Policy Committee
+        Meeting" and "Policy Review Committee Meeting"), since the two
+        sources' times sometimes differ."""
         candidates = simbli_links.get(start.date(), [])
         for simbli_start, _, links in candidates:
             if simbli_start == start:
                 return links
-        same_kind = [links for _, kind, links in candidates if kind == classification]
-        if len(same_kind) == 1:
-            return same_kind[0]
+        words = self._title_words(title)
+        similar = [
+            links
+            for _, simbli_title, links in candidates
+            if words & self._title_words(simbli_title)
+        ]
+        if len(similar) == 1:
+            return similar[0]
         return []
+
+    def _title_words(self, title):
+        return set(re.findall(r"[a-z]+", title.lower())) - self.generic_title_words
 
     def _clean(self, text):
         return re.sub(r"\s+", " ", text or "").strip()
