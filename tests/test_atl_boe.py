@@ -8,6 +8,7 @@ from city_scrapers_core.constants import (
     CANCELLED,
     COMMISSION,
     COMMITTEE,
+    FORUM,
     PASSED,
     TENTATIVE,
 )
@@ -28,18 +29,28 @@ simbli_response = file_response(
 calendar_response = file_response(
     join(dirname(__file__), "files", "atl_boe_calendar.html"), url=calendar_url
 )
-# An event's /fs/elements/110257?occur_id=... page (the Jul 30, 2026 Ethics
-# Committee Meeting), used for every event's description
+december_url = (
+    "https://www.atlantapublicschools.us/fs/elements/110257?cal_date=2026-12-01"
+    "&is_draft=false&is_load_more=true&page_id=17848&parent_id=110257"
+)
+# The Jul 30, 2026 Ethics Committee Meeting's event page
+event_url = (
+    "https://www.atlantapublicschools.us/fs/elements/110257"
+    "?occur_id=77866448_2026-07-30T13%3A00%3A00Z_2026-07-30T14%3A00%3A00Z"
+    "&show_event=true&is_draft=false&is_load_more=true&page_id=17848"
+    "&parent_id=110257"
+)
 event_response = file_response(
-    join(dirname(__file__), "files", "atl_boe_event.html"),
-    url="https://www.atlantapublicschools.us/fs/elements/110257?occur_id=77866448_2026-07-30T13%3A00%3A00Z_2026-07-30T14%3A00%3A00Z&show_ath_event=false&show_event=true&is_draft=false",  # noqa
+    join(dirname(__file__), "files", "atl_boe_event.html"), url=event_url
 )
 
 
 def _fake_cloudflare_get(url, required=True):
-    if url == calendar_url:
+    """The saved December 2026 month. Only one event page is saved, so
+    December's event pages fail and their meetings come from the grid."""
+    if url == december_url:
         return calendar_response
-    if "occur_id=" in url:
+    if url == event_url:
         return event_response
     return None
 
@@ -71,10 +82,7 @@ def test_title():
 
 
 def test_description():
-    assert (
-        parsed_items[0]["description"]
-        == "Dates and times are subject to change/cancellation"
-    )
+    assert parsed_items[0]["description"] == ""
 
 
 def test_start():
@@ -110,7 +118,7 @@ def test_location():
 
 
 def test_source():
-    assert parsed_items[0]["source"] == calendar_url
+    assert parsed_items[0]["source"] == f"{calendar_url}?cal_date=2026-12-07"
 
 
 def test_links():
@@ -138,6 +146,26 @@ def test_all_day(item):
     assert item["all_day"] is False
 
 
+def test_event_page():
+    test_spider = AtlBoeSpider()
+    link = MagicMock(
+        attrib={"data-occur-id": "77866448_2026-07-30T13:00:00Z_2026-07-30T14:00:00Z"}
+    )
+    with freeze_time("2026-12-14"), patch.object(
+        test_spider, "_cloudflare_get", side_effect=_fake_cloudflare_get
+    ):
+        item = test_spider._parse_event(link, {})
+    assert item["title"] == "Ethics Committee Meeting"
+    assert item["start"] == datetime(2026, 7, 30, 9, 0)
+    assert item["end"] == datetime(2026, 7, 30, 10, 0)
+    assert item["description"] == ("Dates and times are subject to change/cancellation")
+    assert item["location"] == AtlBoeSpider.default_location
+    assert item["classification"] == COMMITTEE
+    # The standard notice doesn't make it cancelled
+    assert item["status"] == PASSED
+    assert item["source"] == f"{calendar_url}?cal_date=2026-07-30"
+
+
 def test_cancelled_in_description():
     meeting = {
         "title": "Policy Committee Meeting",
@@ -147,21 +175,35 @@ def test_cancelled_in_description():
     assert spider._get_status(meeting) == CANCELLED
 
 
-def test_match_simbli_links_same_day_same_kind():
+def test_match_simbli_links():
     simbli_links = {
+        datetime(2026, 3, 13).date(): [
+            (datetime(2026, 3, 13, 16, 0), "2- Day Board Retreat", ["retreat"]),
+        ],
         datetime(2026, 11, 18).date(): [
-            (datetime(2026, 11, 18, 16, 0), COMMITTEE, ["audit"]),
-            (datetime(2026, 11, 18, 14, 30), COMMISSION, ["budget"]),
-        ]
+            (datetime(2026, 11, 18, 14, 30), "Budget Commission Meeting", ["budget"]),
+            (datetime(2026, 11, 18, 18, 30), "Policy Review Committee", ["policy"]),
+        ],
     }
+    # Same start time
     assert spider._match_simbli_links(
-        datetime(2026, 11, 18, 14, 30), COMMISSION, simbli_links
-    ) == ["budget"]
+        datetime(2026, 3, 13, 16, 0), "Board Retreat - Day 1", simbli_links
+    ) == ["retreat"]
+    # Same day, a different time, and a shared title word
     assert spider._match_simbli_links(
-        datetime(2026, 11, 18, 15, 0), COMMISSION, simbli_links
-    ) == ["budget"]
+        datetime(2026, 11, 18, 12, 15), "Policy Committee Meeting", simbli_links
+    ) == ["policy"]
+    # Same day, but nothing in common
     assert (
-        spider._match_simbli_links(datetime(2026, 11, 18, 9, 0), BOARD, simbli_links)
+        spider._match_simbli_links(
+            datetime(2026, 3, 13, 12, 0), "Personnel Hearing", simbli_links
+        )
+        == []
+    )
+    assert (
+        spider._match_simbli_links(
+            datetime(2026, 11, 18, 16, 0), "Audit Committee Meeting", simbli_links
+        )
         == []
     )
 
@@ -174,12 +216,35 @@ def test_match_simbli_links_same_day_same_kind():
             AtlBoeSpider.default_location,
         ),
         (
+            "Alonzo A. Crim Center for Learning and Leadership",
+            AtlBoeSpider.default_location,
+        ),
+        (
             "Booker T. Washington High School - 45 Whitehouse Dr SW, Atlanta, GA 30314",  # noqa
             {
                 "name": "Booker T. Washington High School",
                 "address": "45 Whitehouse Dr SW, Atlanta, GA 30314",
             },
         ),
+        (
+            "Pittsburgh Yards (352 University Ave Atlanta, GA 30310) - North Conference Room",  # noqa
+            {
+                "name": "Pittsburgh Yards, North Conference Room",
+                "address": "352 University Ave Atlanta, GA 30310",
+            },
+        ),
+        (
+            "Cascade Elementary School (2326 Venetian Dr. SW Atlanta, GA 30311)",
+            {
+                "name": "Cascade Elementary School",
+                "address": "2326 Venetian Dr. SW Atlanta, GA 30311",
+            },
+        ),
+        (
+            "Center for Learning and Leadership",
+            AtlBoeSpider.default_location,
+        ),
+        ("Zoom", {"name": "Zoom", "address": ""}),
         ("", {"name": "TBD", "address": ""}),
     ],
 )
@@ -187,11 +252,33 @@ def test_parse_location(text, location):
     assert spider._parse_location(text) == location
 
 
+def test_location_from_description():
+    description = (
+        "Alonzo A. Crim Center for Learning and Leadership Board of Education "
+        "Auditorium 130 Trinity Avenue SW Atlanta, Georgia 30303"
+    )
+    assert spider._parse_location("", description) == AtlBoeSpider.default_location
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "District 5 Community Conversation (Virtual)",
+        "District 3 Virtual Community Meeting",
+        "Joint District 5 & District 6 Community Meeting",
+        "District 6 Community Meeting featuring City Councilman Antonio Lewis",
+    ],
+)
+def test_excluded_titles(title):
+    assert AtlBoeSpider.excluded_title_re.search(title)
+
+
 def test_calendar_month_urls():
     test_spider = AtlBoeSpider()
     with freeze_time("2026-12-14"):
         urls = [
-            test_spider._calendar_month_url(m) for m in test_spider._calendar_months()
+            test_spider._element_url(cal_date=f"{m:%Y-%m-%d}")
+            for m in test_spider._calendar_months()
         ]
     assert len(urls) == 19
     assert urls[0] == (
@@ -199,14 +286,16 @@ def test_calendar_month_urls():
         "?cal_date=2025-12-01&is_draft=false&is_load_more=true"
         "&page_id=17848&parent_id=110257"
     )
-    assert urls[12] == calendar_url
+    assert urls[12] == december_url
 
 
 def test_event_url():
-    assert spider._event_url("77866448_2026-07-30T13:00:00Z_2026-07-30T14:00:00Z") == (
-        "https://www.atlantapublicschools.us/fs/elements/110257?occur_id="
-        "77866448_2026-07-30T13%3A00%3A00Z_2026-07-30T14%3A00%3A00Z"
-        "&show_ath_event=false&show_event=true&is_draft=false"
+    assert (
+        spider._element_url(
+            occur_id="77866448_2026-07-30T13:00:00Z_2026-07-30T14:00:00Z",
+            show_event="true",
+        )
+        == event_url
     )
 
 
@@ -252,26 +341,78 @@ def test_simbli_bot_check_reported():
     )
 
 
+def _fake_session(*responses):
+    session = MagicMock()
+    session.get.side_effect = list(responses)
+    return session
+
+
+challenge = MagicMock(
+    status_code=403, text="<title>Just a moment...</title>", content=b""
+)
+ok = MagicMock(status_code=200, text="<html></html>", content=b"<html></html>")
+
+
+def _no_wait_spider(**kwargs):
+    return _spider_with_crawler(request_delay=0, retry_delay=0, **kwargs)
+
+
 def test_cloudflare_challenge_reported():
-    test_spider = _spider_with_crawler(months_back=0, months_ahead=1)
-    challenge = MagicMock(
-        status_code=403, text="<title>Just a moment...</title>", content=b""
-    )
-    with freeze_time("2026-12-14"), patch(
-        "city_scrapers.spiders.atl_boe.cffi_requests.get", return_value=challenge
-    ):
+    test_spider = _no_wait_spider(months_back=0, months_ahead=1)
+    test_spider._session = _fake_session(*[challenge] * 6)
+    with freeze_time("2026-12-14"):
         assert list(test_spider.parse(simbli_response)) == []
+    # 2 months, 3 attempts each
+    assert test_spider._session.get.call_count == 6
     test_spider._on_spider_closed(test_spider, "finished")
     errors = _reported_errors(test_spider)
     assert len(errors) == 1
     assert "2 failed request(s); 0 meetings parsed" in str(errors[0])
 
 
-def test_description_failure_only_warns():
+def test_challenge_retried():
+    test_spider = _no_wait_spider()
+    test_spider._session = _fake_session(challenge, challenge, ok)
+    with patch("city_scrapers.spiders.atl_boe.time.sleep") as sleep:
+        assert test_spider._cloudflare_get(calendar_url) is not None
+    assert test_spider._failed_requests == 0
+    assert [call.args[0] for call in sleep.call_args_list] == [0, 0]
+
+
+def test_retry_delay_doubles():
+    test_spider = _spider_with_crawler(request_delay=0, retry_delay=15, max_retries=2)
+    test_spider._session = _fake_session(challenge, challenge, challenge)
+    with patch("city_scrapers.spiders.atl_boe.time.sleep") as sleep:
+        assert test_spider._cloudflare_get(calendar_url) is None
+    assert [call.args[0] for call in sleep.call_args_list] == [15, 30]
+    assert test_spider._failed_requests == 1
+
+
+def test_requests_spaced_out():
+    test_spider = _spider_with_crawler(request_delay=2)
+    test_spider._session = _fake_session(ok, ok)
+    with patch("city_scrapers.spiders.atl_boe.time.sleep") as sleep:
+        test_spider._cloudflare_get(calendar_url)
+        test_spider._cloudflare_get(calendar_url)
+    assert len(sleep.call_args_list) == 1
+    assert 0 < sleep.call_args.args[0] <= 2
+
+
+def test_session_uses_firefox():
+    test_spider = AtlBoeSpider(request_delay=0)
+    with patch("city_scrapers.spiders.atl_boe.cffi_requests.Session") as session:
+        session.return_value.get.return_value = ok
+        test_spider._cloudflare_get(calendar_url)
+        test_spider._cloudflare_get(calendar_url)
+    session.assert_called_once_with(impersonate="firefox147", timeout=30)
+
+
+def test_event_page_failure_only_warns():
+    """Meetings whose event page fails still come from the month's grid."""
     test_spider = _spider_with_crawler(months_back=0, months_ahead=0)
 
     def calendar_only(url, required=True):
-        if url == calendar_url:
+        if url == december_url:
             return calendar_response
         assert required is False
         return None
@@ -287,13 +428,47 @@ def test_description_failure_only_warns():
 
 
 def test_unrequired_failure_not_counted():
-    test_spider = AtlBoeSpider()
-    challenge = MagicMock(
-        status_code=403, text="<title>Just a moment...</title>", content=b""
-    )
-    with patch(
-        "city_scrapers.spiders.atl_boe.cffi_requests.get", return_value=challenge
-    ) as get:
-        assert test_spider._cloudflare_get(calendar_url, required=False) is None
+    test_spider = _no_wait_spider()
+    test_spider._session = _fake_session(challenge, challenge, challenge)
+    assert test_spider._cloudflare_get(calendar_url, required=False) is None
     assert test_spider._failed_requests == 0
-    assert get.call_args.kwargs["impersonate"] == "firefox147"
+
+
+def test_match_simbli_links_from_live_run():
+    """Cases from the Dec 2026 debug run: times that differ from Simbli's,
+    matched by the titles and Simbli's type column."""
+    simbli_links = spider._parse_simbli(simbli_response)
+
+    def agenda_id(start, title):
+        links = spider._match_simbli_links(start, title, simbli_links)
+        return links[0]["href"].rsplit("=", 1)[-1] if links else None
+
+    assert agenda_id(datetime(2025, 12, 3, 14, 30), "Monthly Board Meeting") == (
+        "123427"
+    )
+    assert (
+        agenda_id(
+            datetime(2026, 1, 12, 10, 0),
+            "Board of Education Swearing-In Ceremony and Organizational Meeting",
+        )
+        == "131821"
+    )
+    assert agenda_id(datetime(2026, 1, 12, 14, 30), "Monthly Board Meeting") == (
+        "130690"
+    )
+    assert agenda_id(datetime(2026, 10, 28, 10, 0), "Personnel Hearing") is None
+
+
+@pytest.mark.parametrize(
+    "title,classification",
+    [
+        ("Monthly Board Meeting", BOARD),
+        ("Policy Review Meeting", COMMITTEE),
+        ("Board Development Meeting", COMMITTEE),
+        ("Ethics Commission Meeting", COMMISSION),
+        ("PERSONNEL HEARING: APS VS Derhonda Ward", FORUM),
+        ("Civil Service Hearing for Tawanda McGahey", FORUM),
+    ],
+)
+def test_parse_classification(title, classification):
+    assert spider._parse_classification(title) == classification

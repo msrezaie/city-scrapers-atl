@@ -1,7 +1,7 @@
 import re
 import time
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import scrapy
@@ -10,6 +10,7 @@ from city_scrapers_core.constants import (
     BOARD,
     COMMISSION,
     COMMITTEE,
+    FORUM,
 )
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import CityScrapersSpider
@@ -40,8 +41,15 @@ class AtlBoeSpider(CityScrapersSpider):
     tzinfo = ZoneInfo(timezone)
 
     calendar_url = "https://www.atlantapublicschools.us/boe/boe-calendar"
+    # The calendar on the page above loads each month and each event's details
+    # from this element
     calendar_element_url = "https://www.atlantapublicschools.us/fs/elements/110257"
-    calendar_page_id = "17848"
+    calendar_element_params = {
+        "is_draft": "false",
+        "is_load_more": "true",
+        "page_id": "17848",
+        "parent_id": "110257",
+    }
     # Calendar months read before and after the current one; set with -a,
     # e.g. -a months_back=3
     months_back = 12
@@ -58,7 +66,9 @@ class AtlBoeSpider(CityScrapersSpider):
     retry_delay = 15
     max_retries = 2
     excluded_title_re = re.compile(r"community (?:conversation|meeting)", re.I)
-    crim_center_re = re.compile(r"\bCrim Center\b|\b130 Trinity\b", re.I)
+    crim_center_re = re.compile(
+        r"\bCenter for Learning and Leadership\b|\b130 Trinity\b", re.I
+    )
     # "Pittsburgh Yards (352 University Ave Atlanta, GA 30310) - North
     # Conference Room"
     name_address_re = re.compile(r"^(.*?)\s*\((\d+[^)]*)\)\s*(?:-\s*(.*))?$")
@@ -72,7 +82,9 @@ class AtlBoeSpider(CityScrapersSpider):
         "committee",
         "education",
         "meeting",
+        "monthly",
         "of",
+        "regular",
         "the",
     }
     # Standard text in every event's description, which would otherwise make
@@ -150,35 +162,32 @@ class AtlBoeSpider(CityScrapersSpider):
     def _parse_calendar_meetings(self, simbli_links):
         seen = set()
         for month in self._calendar_months():
-            response = self._cloudflare_get(self._calendar_month_url(month))
+            response = self._cloudflare_get(
+                self._element_url(cal_date=f"{month:%Y-%m-%d}")
+            )
             if response is None:
                 continue
-            for meeting in self.parse_calendar(response, simbli_links):
-                key = (meeting["start"], meeting["title"])
+            for event in self._calendar_events(response):
+                # A month's grid also shows the first and last days of the
+                # months around it
+                key = event.attrib.get("data-occur-id") or event.get()
                 if key in seen:
                     continue
                 seen.add(key)
-                self._meetings_parsed += 1
-                yield meeting
+                meeting = self._parse_event(event, simbli_links)
+                if meeting:
+                    self._meetings_parsed += 1
+                    yield meeting
 
     def _calendar_months(self):
         this_month = datetime.now(self.tzinfo).date().replace(day=1)
         for offset in range(-self.months_back, self.months_ahead + 1):
             yield this_month + relativedelta(months=offset)
 
-    def _calendar_month_url(self, month):
-        if month == datetime.now(self.tzinfo).date().replace(day=1):
-            return self.calendar_url
+    def _element_url(self, **params):
         return (
-            f"{self.calendar_element_url}?cal_date={month:%Y-%m-%d}"
-            f"&is_draft=false&is_load_more=true&page_id={self.calendar_page_id}"
-            "&parent_id=110257"
-        )
-
-    def _event_url(self, occur_id):
-        return (
-            f"{self.calendar_element_url}?occur_id={quote(occur_id, safe='')}"
-            "&show_ath_event=false&show_event=true&is_draft=false"
+            f"{self.calendar_element_url}?"
+            f"{urlencode({**params, **self.calendar_element_params})}"
         )
 
     def _cloudflare_get(self, url, required=True):
@@ -223,45 +232,45 @@ class AtlBoeSpider(CityScrapersSpider):
             return None, f"HTTP {r.status_code}"
         return HtmlResponse(url=url, body=r.content, encoding="utf-8"), None
 
-    def parse_calendar(self, response, simbli_links):
-        """All-day events (holidays and breaks) have an "All Day" label
-        instead of start and end times, and are skipped."""
+    def _calendar_events(self, response):
+        """The event links of a month, without all-day events (holidays and
+        breaks, which have an "All Day" label instead of times) and excluded
+        titles."""
         for event in response.css(".fsCalendarDaybox .fsCalendarInfo"):
             if event.css(".fsAllDayEvent"):
                 continue
-            meeting = self._parse_calendar_event(event, simbli_links)
-            if meeting:
-                yield meeting
+            link = event.css("a.fsCalendarEventLink")
+            if not link:
+                continue
+            title = self._clean(link.attrib.get("title", ""))
+            if self.excluded_title_re.search(title):
+                continue
+            yield link[0]
 
-    def _parse_calendar_event(self, event, simbli_links):
-        link = event.css("a.fsCalendarEventLink")
-        title = self._clean(
-            link.attrib.get("title") or " ".join(link.css("::text").getall())
-        )
-        if not title or self.excluded_title_re.search(title):
-            return None
-        start = self._parse_iso(event.css("time.fsStartTime::attr(datetime)").get())
-        if not start:
+    def _parse_event(self, link, simbli_links):
+        """Parse a meeting from its event page, or from the month's grid when
+        the event page can't be loaded."""
+        occur_id = link.attrib.get("data-occur-id")
+        fields = None
+        if occur_id:
+            fields = self._event_page_fields(occur_id)
+        if fields is None:
+            fields = self._grid_fields(link)
+        title, start, end, location_text, description = fields
+        if not title or not start:
             self.logger.warning("Skipping calendar event %r with no start", title)
             return None
-        end = self._parse_iso(event.css("time.fsEndTime::attr(datetime)").get())
-        occur_id = link.attrib.get("data-occur-id")
-        description = self._parse_description(occur_id) if occur_id else ""
-        classification = self._parse_classification(title)
         meeting = Meeting(
             title=title,
             description=description,
-            classification=classification,
+            classification=self._parse_classification(title),
             start=start,
             end=end if end and end > start else None,
             all_day=False,
             time_notes="",
-            location=self._parse_location(
-                self._clean(" ".join(event.css(".fsLocation ::text").getall())),
-                description,
-            ),
+            location=self._parse_location(location_text, description),
             links=self._match_simbli_links(start, title, simbli_links),
-            source=self.calendar_url,
+            source=f"{self.calendar_url}?cal_date={start:%Y-%m-%d}",
         )
         status_item = dict(meeting)
         status_item["description"] = self.standard_notice_re.sub("", description)
@@ -269,11 +278,37 @@ class AtlBoeSpider(CityScrapersSpider):
         meeting["id"] = self._get_id(meeting)
         return meeting
 
-    def _parse_description(self, occur_id):
-        response = self._cloudflare_get(self._event_url(occur_id), required=False)
+    def _event_page_fields(self, occur_id):
+        """(title, start, end, location, description) from an event's page,
+        or None if it can't be loaded."""
+        response = self._cloudflare_get(
+            self._element_url(occur_id=occur_id, show_event="true"), required=False
+        )
         if response is None:
-            return ""
-        return self._clean(" ".join(response.css(".fsDescription ::text").getall()))
+            return None
+        details = response.css(".fsEventDetails")
+        title = self._clean(" ".join(response.css(".fsTitle::text").getall()))
+        if not title or not details:
+            self.logger.warning("No event details for %s, using the month", occur_id)
+            return None
+        return (
+            title,
+            self._parse_iso(details.css("time.fsStartTime::attr(datetime)").get()),
+            self._parse_iso(details.css("time.fsEndTime::attr(datetime)").get()),
+            self._clean(" ".join(details.css(".fsLocation ::text").getall())),
+            self._clean(" ".join(response.css(".fsDescription ::text").getall())),
+        )
+
+    def _grid_fields(self, link):
+        """The same fields from the month's grid, which has no description."""
+        event = link.xpath("./ancestor::div[contains(@class, 'fsCalendarInfo')][1]")
+        return (
+            self._clean(link.attrib.get("title", "")),
+            self._parse_iso(event.css("time.fsStartTime::attr(datetime)").get()),
+            self._parse_iso(event.css("time.fsEndTime::attr(datetime)").get()),
+            self._clean(" ".join(event.css(".fsLocation ::text").getall())),
+            "",
+        )
 
     def _parse_iso(self, value):
         """ "2026-12-07T14:30:00-05:00" as a naive Atlanta time."""
@@ -322,8 +357,10 @@ class AtlBoeSpider(CityScrapersSpider):
             return ADVISORY_COMMITTEE
         if "commission" in text:
             return COMMISSION
-        if "committee" in text:
+        if "committee" in text or re.search(r"policy review|board development", text):
             return COMMITTEE
+        if "hearing" in text:
+            return FORUM
         return BOARD
 
     def _parse_simbli(self, response):
@@ -350,7 +387,13 @@ class AtlBoeSpider(CityScrapersSpider):
             links = self._parse_simbli_links(row)
             if not links:
                 continue
-            title = self._clean(" ".join(row.css("td:nth-child(2) a ::text").getall()))
+            # The type column ("Board Organizational Meeting") helps matching
+            title = self._clean(
+                " ".join(
+                    row.css("td:nth-child(2) a ::text").getall()
+                    + row.css("td:nth-child(4) ::text").getall()
+                )
+            )
             links_by_date.setdefault(start.date(), []).append((start, title, links))
         return links_by_date
 
@@ -381,11 +424,16 @@ class AtlBoeSpider(CityScrapersSpider):
         similar = [
             links
             for _, simbli_title, links in candidates
-            if words & self._title_words(simbli_title)
+            if self._similar_titles(words, self._title_words(simbli_title))
         ]
         if len(similar) == 1:
             return similar[0]
         return []
+
+    def _similar_titles(self, words, other_words):
+        """Titles share a distinctive word, or neither has one ("Monthly Board
+        Meeting" and "Atlanta Board of Education Meeting")."""
+        return bool(words & other_words) or not (words or other_words)
 
     def _title_words(self, title):
         return set(re.findall(r"[a-z]+", title.lower())) - self.generic_title_words
