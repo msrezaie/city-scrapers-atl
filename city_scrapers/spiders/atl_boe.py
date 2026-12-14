@@ -41,8 +41,7 @@ class AtlBoeSpider(CityScrapersSpider):
     tzinfo = ZoneInfo(timezone)
 
     calendar_url = "https://www.atlantapublicschools.us/boe/boe-calendar"
-    # The calendar on the page above loads each month and each event's details
-    # from this element
+    # The calendar on the page above loads each month from this element
     calendar_element_url = "https://www.atlantapublicschools.us/fs/elements/110257"
     calendar_element_params = {
         "is_draft": "false",
@@ -87,11 +86,6 @@ class AtlBoeSpider(CityScrapersSpider):
         "regular",
         "the",
     }
-    # Standard text in every event's description, which would otherwise make
-    # _get_status mark every meeting cancelled
-    standard_notice_re = re.compile(
-        r"dates and times are subject to change\s*/\s*cancell?ation\.?", re.I
-    )
 
     # The listing page renders its newest 50 meetings, about 13 months. Its
     # API and each meeting's page are behind bot checks that Scrapy can't
@@ -170,7 +164,8 @@ class AtlBoeSpider(CityScrapersSpider):
             for event in self._calendar_events(response):
                 # A month's grid also shows the first and last days of the
                 # months around it
-                key = event.attrib.get("data-occur-id") or event.get()
+                link = event.css("a.fsCalendarEventLink")
+                key = link.attrib.get("data-occur-id") or event.get()
                 if key in seen:
                     continue
                 seen.add(key)
@@ -190,10 +185,10 @@ class AtlBoeSpider(CityScrapersSpider):
             f"{urlencode({**params, **self.calendar_element_params})}"
         )
 
-    def _cloudflare_get(self, url, required=True):
+    def _cloudflare_get(self, url):
         """GET a page behind Cloudflare, retrying a challenge or error.
-        Returns an HtmlResponse, or None after counting the failure, or only
-        logging it when not required. Blocks the reactor while it runs."""
+        Returns an HtmlResponse, or None after counting the failure. Blocks
+        the reactor while it runs."""
         reason = None
         for attempt in range(self.max_retries + 1):
             if attempt:
@@ -203,11 +198,7 @@ class AtlBoeSpider(CityScrapersSpider):
             response, reason = self._cloudflare_attempt(url)
             if response is not None:
                 return response
-        reason = f"{url}: {reason} after {self.max_retries + 1} attempts"
-        if required:
-            self._count_failure(reason)
-        else:
-            self.logger.warning("Request failed: %s", reason)
+        self._count_failure(f"{url}: {reason} after {self.max_retries + 1} attempts")
         return None
 
     def _cloudflare_attempt(self, url):
@@ -233,82 +224,47 @@ class AtlBoeSpider(CityScrapersSpider):
         return HtmlResponse(url=url, body=r.content, encoding="utf-8"), None
 
     def _calendar_events(self, response):
-        """The event links of a month, without all-day events (holidays and
-        breaks, which have an "All Day" label instead of times) and excluded
-        titles."""
+        """The events of a month, without all-day events (holidays and breaks,
+        which have an "All Day" label instead of times) and excluded titles."""
         for event in response.css(".fsCalendarDaybox .fsCalendarInfo"):
             if event.css(".fsAllDayEvent"):
                 continue
-            link = event.css("a.fsCalendarEventLink")
-            if not link:
-                continue
-            title = self._clean(link.attrib.get("title", ""))
-            if self.excluded_title_re.search(title):
-                continue
-            yield link[0]
+            title = self._clean(
+                event.css("a.fsCalendarEventLink::attr(title)").get(default="")
+            )
+            if title and not self.excluded_title_re.search(title):
+                yield event
 
-    def _parse_event(self, link, simbli_links):
-        """Parse a meeting from its event page, or from the month's grid when
-        the event page can't be loaded."""
-        occur_id = link.attrib.get("data-occur-id")
-        fields = None
-        if occur_id:
-            fields = self._event_page_fields(occur_id)
-        if fields is None:
-            fields = self._grid_fields(link)
-        title, start, end, location_text, description = fields
-        if not title or not start:
+    def _parse_event(self, event, simbli_links):
+        """Parse a meeting from its entry in the month's grid. Each event's
+        own page has a description, but it's not requested: most are empty or
+        only say dates are subject to change, and each would be another
+        request through Cloudflare."""
+        title = self._clean(
+            event.css("a.fsCalendarEventLink::attr(title)").get(default="")
+        )
+        start = self._parse_iso(event.css("time.fsStartTime::attr(datetime)").get())
+        if not start:
             self.logger.warning("Skipping calendar event %r with no start", title)
             return None
+        end = self._parse_iso(event.css("time.fsEndTime::attr(datetime)").get())
         meeting = Meeting(
             title=title,
-            description=description,
+            description="",
             classification=self._parse_classification(title),
             start=start,
             end=end if end and end > start else None,
             all_day=False,
             time_notes="",
-            location=self._parse_location(location_text, description),
+            location=self._parse_location(
+                self._clean(" ".join(event.css(".fsLocation ::text").getall()))
+            ),
             links=self._match_simbli_links(start, title, simbli_links),
             source=f"{self.calendar_url}?cal_date={start:%Y-%m-%d}",
         )
-        status_item = dict(meeting)
-        status_item["description"] = self.standard_notice_re.sub("", description)
-        meeting["status"] = self._get_status(status_item)
+        meeting["status"] = self._get_status(meeting)
         meeting["id"] = self._get_id(meeting)
         return meeting
-
-    def _event_page_fields(self, occur_id):
-        """(title, start, end, location, description) from an event's page,
-        or None if it can't be loaded."""
-        response = self._cloudflare_get(
-            self._element_url(occur_id=occur_id, show_event="true"), required=False
-        )
-        if response is None:
-            return None
-        details = response.css(".fsEventDetails")
-        title = self._clean(" ".join(response.css(".fsTitle::text").getall()))
-        if not title or not details:
-            self.logger.warning("No event details for %s, using the month", occur_id)
-            return None
-        return (
-            title,
-            self._parse_iso(details.css("time.fsStartTime::attr(datetime)").get()),
-            self._parse_iso(details.css("time.fsEndTime::attr(datetime)").get()),
-            self._clean(" ".join(details.css(".fsLocation ::text").getall())),
-            self._clean(" ".join(response.css(".fsDescription ::text").getall())),
-        )
-
-    def _grid_fields(self, link):
-        """The same fields from the month's grid, which has no description."""
-        event = link.xpath("./ancestor::div[contains(@class, 'fsCalendarInfo')][1]")
-        return (
-            self._clean(link.attrib.get("title", "")),
-            self._parse_iso(event.css("time.fsStartTime::attr(datetime)").get()),
-            self._parse_iso(event.css("time.fsEndTime::attr(datetime)").get()),
-            self._clean(" ".join(event.css(".fsLocation ::text").getall())),
-            "",
-        )
 
     def _parse_iso(self, value):
         """ "2026-12-07T14:30:00-05:00" as a naive Atlanta time."""
@@ -323,14 +279,11 @@ class AtlBoeSpider(CityScrapersSpider):
             dt = dt.astimezone(self.tzinfo).replace(tzinfo=None)
         return dt
 
-    def _parse_location(self, text, description=""):
+    def _parse_location(self, text):
         """The calendar writes locations as "Name - Street, City, ST ZIP",
         "Name (Street, City, ST ZIP)" or "Name (Street...) - Room". The
-        board's own building gets one address. Without a location, the
-        description is checked for the board's building."""
+        board's own building gets one address."""
         if not text:
-            if self.crim_center_re.search(description):
-                return self.default_location
             return {"name": "TBD", "address": ""}
         if self.crim_center_re.search(text):
             return self.default_location
