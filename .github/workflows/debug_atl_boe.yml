@@ -1,0 +1,72 @@
+name: Debug atl_boe
+
+on:
+  push:
+    branches:
+      - debug_atl_boe
+  workflow_dispatch:
+
+env:
+  PYTHON_VERSION: 3.11
+  PIPENV_VENV_IN_PROJECT: true
+  SCRAPY_SETTINGS_MODULE: city_scrapers.settings.base
+  # Same as the cron and staging crawls
+  AUTOTHROTTLE_MAX_DELAY: 30.0
+  AUTOTHROTTLE_START_DELAY: 1.5
+  AUTOTHROTTLE_TARGET_CONCURRENCY: 3.0
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip pipenv
+          pipenv sync
+          pipenv run pip list | grep -iE "^(scrapy|twisted|w3lib|city.scrapers.core|curl.cffi) "
+
+      # The calendar (Cloudflare) is fetched with curl-cffi inside the spider,
+      # and Simbli (Incapsula) with plain Scrapy. No probe requests here, so
+      # the crawl is the runner's first request to either site
+
+      - name: Runner IP
+        run: curl -sS https://api.ipify.org; echo
+
+      - name: Run spider with full logging
+        run: |
+          export PYTHONPATH=$(pwd):$PYTHONPATH
+          pipenv run scrapy crawl atl_boe -O output.json -s LOG_LEVEL=DEBUG \
+            2>&1 | tee crawl.log || true
+          echo "--- spider log (Simbli listing, calendar months, event descriptions)"
+          grep -E "\[atl_boe\] (INFO|WARNING|ERROR)" crawl.log || true
+          echo "--- stats"
+          grep -E "downloader/response_status_count|item_scraped_count|spider_exceptions|finish_reason|elapsed_time|log_count/(WARNING|ERROR)" crawl.log || true
+          echo "--- meetings"
+          python3 -c "
+          import collections, json
+          try:
+              items = json.load(open('output.json'))
+          except Exception as e:
+              print('no output.json:', e); raise SystemExit
+          linked = [i for i in items if i['links']]
+          described = [i for i in items if i['description']]
+          print(len(items), 'meetings from the calendar,', len(linked), 'with a Simbli agenda link,', len(described), 'with a description')
+          print('by month:', sorted(collections.Counter(i['start'][:7] for i in items).items()))
+          print('by status:', sorted(collections.Counter(i['status'] for i in items).items()))
+          print('titles:', sorted(collections.Counter(i['title'] for i in items).items()))
+          "
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atl-boe-debug
+          path: |
+            crawl.log
+            output.json
