@@ -24,7 +24,7 @@ class AtlBoeSourceError(Exception):
 
 
 class AtlBoeSpider(CityScrapersSpider):
-    """Meetings from the APS Board of Education calendar (Finalsite).
+    """Meetings come from the APS Board of Education calendar (Finalsite).
     Simbli, the board's agenda system, only adds each meeting's agenda link.
 
     The calendar is behind Cloudflare, which answers Scrapy, curl and a Chrome
